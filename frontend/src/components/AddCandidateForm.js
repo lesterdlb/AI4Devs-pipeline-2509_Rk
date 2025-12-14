@@ -4,6 +4,7 @@ import { Trash } from 'react-bootstrap-icons';
 import FileUploader from './FileUploader';
 import DatePicker from 'react-datepicker';
 import 'react-datepicker/dist/react-datepicker.css';
+import config from '../config';
 
 const AddCandidateForm = () => {
     const [candidate, setCandidate] = useState({
@@ -73,7 +74,7 @@ const AddCandidateForm = () => {
                 endDate: experience.endDate ? experience.endDate.toISOString().slice(0, 10) : ''
             }));
 
-            const res = await fetch('http://localhost:3010/candidates', {
+            const res = await fetch(`${config.API_URL}/candidates`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
