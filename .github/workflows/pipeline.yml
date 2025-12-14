@@ -1,0 +1,170 @@
+name: CI/CD Pipeline
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened]
+        branches: [main, master]
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    test-backend:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: '20'
+                  cache: 'npm'
+                  cache-dependency-path: backend/package-lock.json
+
+            - name: Install Dependencies
+              run: cd backend && npm ci
+
+            - name: Run Tests
+              run: cd backend && npm test
+
+    build-backend:
+        needs: test-backend
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: '20'
+                  cache: 'npm'
+                  cache-dependency-path: backend/package-lock.json
+
+            - name: Install & Build
+              run: |
+                  cd backend
+                  npm ci
+                  npm run build
+
+            - name: Archive Build Artifacts
+              uses: actions/upload-artifact@v4
+              with:
+                  name: backend-build
+                  path: |
+                      backend/dist
+                      backend/package.json
+                      backend/package-lock.json
+                      backend/prisma
+                      docker-compose.prod.yml
+
+    deploy:
+        needs: build-backend
+        runs-on: ubuntu-latest
+        steps:
+            - name: Download Build Artifacts
+              uses: actions/download-artifact@v4
+              with:
+                  name: backend-build
+                  path: ./deploy
+
+            - name: Prepare Deployment Package
+              run: |
+                  mkdir -p deploy-package
+                  cp -r deploy/backend/* deploy-package/
+                  cp deploy/docker-compose.prod.yml deploy-package/
+                  ls -la deploy-package
+
+            - name: Copy Files to EC2
+              uses: appleboy/scp-action@v0.1.7
+              with:
+                  host: ${{ secrets.EC2_HOST }}
+                  username: ${{ secrets.EC2_USER }}
+                  key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+                  source: 'deploy-package'
+                  target: '/home/${{ secrets.EC2_USER }}/app-temp'
+                  strip_components: 0
+
+            - name: Deploy and Configure Application
+              uses: appleboy/ssh-action@v1.0.3
+              env:
+                  DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+                  DB_USER: ${{ secrets.DB_USER }}
+                  DB_NAME: ${{ secrets.DB_NAME }}
+                  DB_PORT: ${{ secrets.DB_PORT }}
+              with:
+                  host: ${{ secrets.EC2_HOST }}
+                  username: ${{ secrets.EC2_USER }}
+                  key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+                  envs: DB_PASSWORD,DB_USER,DB_NAME,DB_PORT
+                  script: |
+                      set -e
+
+                      echo "=== Moving files to app directory ==="
+                      mkdir -p ~/app
+                      rsync -av --delete ~/app-temp/deploy-package/ ~/app/
+                      rm -rf ~/app-temp
+                      cd ~/app
+
+                      echo "=== Creating .env file ==="
+                      cat > .env << EOF
+                      DB_PASSWORD=${DB_PASSWORD}
+                      DB_USER=${DB_USER}
+                      DB_NAME=${DB_NAME}
+                      DB_PORT=${DB_PORT}
+                      DATABASE_URL="postgresql://${DB_USER}:${DB_PASSWORD}@localhost:${DB_PORT}/${DB_NAME}"
+                      NODE_ENV=production
+                      EOF
+
+                      echo "=== Starting PostgreSQL with Docker Compose ==="
+                      docker compose -f docker-compose.prod.yml down || true
+                      docker compose -f docker-compose.prod.yml up -d
+
+                      echo "=== Waiting for PostgreSQL to be ready ==="
+                      for i in {1..30}; do
+                          if docker compose -f docker-compose.prod.yml exec -T db pg_isready -U ${DB_USER} -d ${DB_NAME} > /dev/null 2>&1; then
+                              echo "PostgreSQL is ready!"
+                              break
+                          fi
+                          echo "Waiting for PostgreSQL... ($i/30)"
+                          sleep 2
+                      done
+
+                      echo "=== Installing production dependencies ==="
+                      npm ci --only=production
+
+                      echo "=== Generating Prisma Client ==="
+                      npx prisma generate
+
+                      echo "=== Running database migrations ==="
+                      npx prisma migrate deploy
+
+                      echo "=== Running database seed (if needed) ==="
+                      npx prisma db seed || echo "Seed already applied or failed (non-critical)"
+
+                      echo "=== Verifying build artifacts ==="
+                      if [ ! -f "dist/src/index.js" ]; then
+                          echo "ERROR: dist/src/index.js not found!"
+                          ls -la dist/
+                          exit 1
+                      fi
+                      echo "✓ dist/src/index.js exists"
+
+                      echo "=== Restarting application with PM2 ==="
+                      if pm2 describe backend > /dev/null 2>&1; then
+                          echo "Found existing PM2 process, restarting..."
+                          pm2 restart backend --update-env
+                          pm2 logs backend --lines 20 --nostream
+                      else
+                          echo "No existing PM2 process found, starting new one..."
+                          pm2 start dist/src/index.js --name backend --env production
+                          sleep 2
+                          pm2 logs backend --lines 20 --nostream
+                      fi
+
+                      echo "=== Saving PM2 configuration ==="
+                      pm2 save
+
+                      echo "=== Deployment completed successfully ==="
+                      pm2 status
+                      pm2 info backend
